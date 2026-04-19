@@ -1,0 +1,52 @@
+# MindSense — Federated Mental Health Classification Architecture
+
+## 1. Project Overview
+MindSense is a privacy-preserving mental health risk detection platform. It uses Federated Learning (FL) to train a classification model without centralizing user data (smartphone usage patterns). Instead of sending private data to a central server, the training happens locally on the users' devices (simulated as clients). Only the *model weights* (the learned parameters) are sent to the server.
+
+## 2. Model Architecture
+**Algorithm**: Multinomial Logistic Regression (`sklearn.linear_model.LogisticRegression`)
+**Features**: 7 smartphone usage metrics (screen time, daily unlocks, app usage social, sleep hours, night phone usage, call frequency, message frequency).
+**Labels**: Mental Health Risk Level (0: Low, 1: Medium, 2: High).
+**Why Logistic Regression?**
+1. **Explainability**: The linear coefficients are directly interpretable, making it ideal for SHAP (Explainable AI), which the project uses to tell users *why* they received a specific risk level.
+2. **Federated Learning Compatibility**: Logistic regression parameters can be easily extracted as simple numpy arrays (coefficients and intercept) and linearly averaged on the server.
+
+## 3. The Federated Learning Process (Flower Framework)
+The system uses the **Flower** (flwr) framework to orchestrate the distributed training.
+
+**Step-by-Step Flow:**
+1. **Server Initialization**: The central server initializes a global Logistic Regression model with random/initial weights. It scales the baseline data and establishes the global standard scaler.
+2. **Distribution**: The server sends the current global weights to the participating clients.
+3. **Local Training (Client-Side)**:
+   - Each client (simulated inside `MentalHealthClient`) receives its local partition of the dataset.
+   - It replaces its local model's parameters with the server's parameters.
+   - It runs local training (`model.fit()`) on its private local smartphone usage data.
+   - After learning from the local data, it extracts the updated parameters (`model.coef_` and `model.intercept_`).
+4. **Aggregation (Server-Side)**:
+   - The clients send ONLY their updated parameter arrays (weights) and the number of samples they hold back to the server.
+   - The server uses the **FedAvg (Federated Averaging)** strategy to combine these updates. It computes a weighted average of all client parameters (clients with more data have a proportionally higher impact on the average).
+5. **Differential Privacy (Optional)**: If configured (DP Noise > 0), the Custom `DPFedAvg` strategy adds Gaussian noise to the aggregated weights. This ensures that the final global model does not memorize the exact data points of any individual client, providing mathematical privacy guarantees.
+6. **Iteration**: This process (Steps 2-5) repeats for the requested number of *Rounds*.
+
+## 4. How the .pkl File Updates
+The final result of the training is a `.pkl` (pickle) file stored in `backend/models/global_model.pkl`.
+
+**What is inside the .pkl bundle?**
+- `model`: The trained `LogisticRegression` object with the final globally averaged weights.
+- `scaler`: The `StandardScaler` used to normalize incoming data so the model receives numbers in the same range it was trained on.
+- Metadata: `version`, `accuracy`, `feature_columns`, and `label_map`.
+
+**The Update Mechanism:**
+- After all Federated rounds complete, the server (`server.py`) takes the final aggregated parameters (`global_weights`) from the Flower strategy.
+- It instantiates a fresh `LogisticRegression` model and injects these final weights into it.
+- It evaluates this final model against a held-out test set to determine the global accuracy.
+- Finally, it calls `joblib.dump()` to serialize the entire bundle into `global_model.pkl`, overwriting the previous iteration.
+- A new random `version` number is assigned based on the training iteration count.
+
+## 5. End-to-End Prediction Flow
+Once the `.pkl` is updated:
+1. When a user requests a prediction (`POST /predict`), the backend API loads `global_model.pkl`.
+2. It uses the `scaler` from the bundle to normalize the user's input.
+3. It passes the scaled input to the `model.predict()` function.
+4. It computes SHAP values based on the model's coefficients.
+5. It returns the Risk Level and the explanation back to the frontend.
